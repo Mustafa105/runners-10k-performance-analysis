@@ -1,0 +1,229 @@
+---
+title: "What drives a runner's 10K time, and how well can we predict it?"
+output:
+  github_document:
+    toc: false
+    fig_width: 9
+    fig_height: 4.6
+    dev: png
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.path = "images/", dpi = 150)
+suppressPackageStartupMessages({
+  library(dplyr); library(ggplot2); library(scales); library(lmtest); library(sandwich)
+})
+blue <- "#257de0"; orange <- "#f47230"; grey <- "#9c9c9c"; ink <- "#191919"
+theme_set(theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "#ececec"),
+        plot.title = element_text(face = "bold", colour = ink),
+        plot.subtitle = element_text(colour = "#666666"),
+        legend.position = "none"))
+f2 <- function(x, d = 2) formatC(x, format = "f", digits = d)
+set.seed(2026)
+
+train <- read.csv("data/runners_train.csv")
+test  <- read.csv("data/runners_test.csv")
+```
+
+> **Context:** team hackathon in the *Quantitative Methods* course of my Master's in Digital
+> Innovation & Data-Driven Management (Università degli Studi di Milano, 2026). This repository is
+> my own write-up and re-analysis of the work. The course dataset is **not redistributed** here.
+>
+> **Tools:** R · `lm` · `lmtest` / `sandwich` (robust standard errors, RESET, Breusch–Pagan) ·
+> forward stepwise selection with BIC · train/test evaluation
+
+**Data:** `r nrow(train)` runners for training and `r nrow(test)` new runners for testing, with
+age, sex, height, weight, BMI, VO₂ max, weekly mileage, speed sessions, resting heart rate,
+running experience, training commitment, stride length and **10K time in minutes** (the target).
+
+## Key results
+
+```{r models}
+prep <- function(d) {
+  d$log_wm <- log(d$weekly_mileage_km)
+  d
+}
+train <- prep(train); test <- prep(test)
+
+quad_vars <- c("age", "bmi", "vo2_max", "start_age", "running_experience_months",
+               "training_commitment", "height_cm", "stride", "log_wm")
+add_quad <- function(d, ref) {         # centre with TRAINING means, then square
+  for (v in quad_vars) {
+    d[[paste0(v, "_c")]]  <- d[[v]] - mean(ref[[v]])
+    d[[paste0(v, "_sq")]] <- d[[paste0(v, "_c")]]^2
+  }
+  d
+}
+tr <- add_quad(train, train); te <- add_quad(test, train)
+
+rmse <- function(m, d) sqrt(mean((d$tenk_time_minutes - predict(m, d))^2))
+
+# 0. Naive baseline: predict the training mean for everyone
+base_rmse <- sqrt(mean((te$tenk_time_minutes - mean(tr$tenk_time_minutes))^2))
+# 1. Demographics only
+m1 <- lm(tenk_time_minutes ~ age_c + age_sq + female, data = tr)
+# 2. Benchmark: + fitness and training volume
+m2 <- lm(tenk_time_minutes ~ vo2_max + age_c + age_sq + female + log_wm, data = tr)
+# 3. Automatic selection: forward stepwise with BIC over all variables + centred squares
+full_f <- as.formula(paste("tenk_time_minutes ~ female + speed_work_sessions +",
+                           paste(c(paste0(quad_vars, "_c"), paste0(quad_vars, "_sq")),
+                                 collapse = " + ")))
+null_m <- lm(tenk_time_minutes ~ 1, data = tr)
+m3 <- step(null_m, scope = list(lower = null_m, upper = lm(full_f, data = tr)),
+           direction = "forward", k = log(nrow(tr)), trace = 0)
+
+res <- tibble(
+  Model = c("Naive: average time for everyone", "Age + sex",
+            "+ VO₂ max + log(weekly km)", "BIC-selected model"),
+  Predictors = c(0, 3, 5, length(coef(m3)) - 1),
+  `Adj. R² (train)` = c(NA, summary(m1)$adj.r.squared, summary(m2)$adj.r.squared,
+                        summary(m3)$adj.r.squared),
+  `RMSE on 300 new runners (min)` = c(base_rmse, rmse(m1, te), rmse(m2, te), rmse(m3, te))
+)
+best <- res$`RMSE on 300 new runners (min)`[4]
+gain <- 1 - best / base_rmse
+```
+
+1. **The final model predicts a new runner's 10K time with a typical error (RMSE) of
+   `r f2(best, 1)` minutes**, compared with `r f2(base_rmse, 1)` minutes when simply guessing the
+   average time. That is a `r percent(gain, 1)` reduction in error on data the model had never seen.
+2. **Aerobic fitness (VO₂ max) and training volume are the strongest drivers.** Age and sex alone
+   explain about a quarter of the variation (adj. R² `r f2(summary(m1)$adj.r.squared, 2)`); adding VO₂ max and
+   weekly mileage lifts it to `r f2(summary(m2)$adj.r.squared, 2)`.
+3. **Two "surprising" correlations came from confounding and selection, not causation** (see EDA below). Checking these
+   before modelling kept us from building on misleading relationships.
+
+```{r results-table}
+knitr::kable(res |> mutate(`Adj. R² (train)` = ifelse(is.na(`Adj. R² (train)`), "-", f2(`Adj. R² (train)`, 3)),
+                           `RMSE on 300 new runners (min)` = f2(`RMSE on 300 new runners (min)`, 2)),
+             align = "lrrr")
+```
+
+Variables kept by the BIC selection: `r paste0("<code>", names(coef(m3))[-1], "</code>", collapse = ", ")`.
+
+```{r pred-plot, fig.height=5, fig.width=6.5}
+pd <- tibble(actual = te$tenk_time_minutes, predicted = predict(m3, te))
+ggplot(pd, aes(actual, predicted)) +
+  geom_abline(slope = 1, intercept = 0, colour = grey, linetype = "dashed") +
+  geom_point(colour = blue, alpha = 0.55, size = 2) +
+  coord_equal() +
+  labs(title = "Predicted vs actual 10K time, 300 new runners",
+       subtitle = sprintf("RMSE %s min. Dashed line = perfect prediction", f2(best, 2)),
+       x = "Actual time (min)", y = "Predicted time (min)")
+```
+
+## Exploratory analysis: three things worth checking first
+
+```{r eda-bmi, fig.height=4.3}
+r_bh <- cor(train$height_m, train$bmi); r_wh <- cor(train$height_m, train$weight_kg)
+ggplot(train, aes(height_cm, bmi)) +
+  geom_point(colour = blue, alpha = 0.25, size = 1.2) +
+  geom_smooth(method = "lm", colour = orange, se = FALSE, linewidth = 1) +
+  labs(title = sprintf("Taller runners have a higher BMI (r = %s), not a lower one", f2(r_bh)),
+       subtitle = sprintf("The formula BMI = weight / height² suggests the opposite, but height and weight are strongly linked (r = %s)", f2(r_wh)),
+       x = "Height (cm)", y = "BMI")
+```
+
+**1. A formula is not a data relationship.** BMI falls with height only if weight is held
+constant. In real data taller people are heavier, and that effect dominates.
+
+```{r eda-vo2, fig.height=4.3}
+r_va <- cor.test(train$age, train$vo2_max)
+ggplot(train, aes(age, vo2_max)) +
+  geom_point(colour = blue, alpha = 0.25, size = 1.2) +
+  geom_smooth(method = "lm", colour = orange, se = FALSE, linewidth = 1) +
+  labs(title = sprintf("VO2 max rises slightly with age in this sample (r = %s, p = %s)", f2(r_va$estimate), formatC(r_va$p.value, format = "e", digits = 0)),
+       subtitle = "Physiologically it declines with age; here older runners are likely the most dedicated ones (selection effect)",
+       x = "Age (years)", y = "VO2 max")
+```
+
+**2. Selection effects.** VO₂ max normally declines with age. A weak but significant positive correlation here most
+likely means that the older people in the sample are the ones who kept training seriously.
+Causal conclusions from this sample would be wrong.
+
+```{r eda-mileage, fig.height=4.3}
+fit_lin <- lm(tenk_time_minutes ~ weekly_mileage_km, data = train)
+fit_log <- lm(tenk_time_minutes ~ log_wm, data = train)
+ggplot(train, aes(weekly_mileage_km, tenk_time_minutes)) +
+  geom_point(colour = blue, alpha = 0.25, size = 1.2) +
+  geom_smooth(method = "lm", formula = y ~ log(x), colour = orange, se = FALSE, linewidth = 1) +
+  labs(title = "Extra kilometres help most at low mileage: diminishing returns",
+       subtitle = sprintf("Log fit R² = %s vs linear R² = %s, so mileage enters the model as log(km)",
+                          f2(summary(fit_log)$r.squared, 3), f2(summary(fit_lin)$r.squared, 3)),
+       x = "Weekly mileage (km)", y = "10K time (min)")
+```
+
+**3. Diminishing returns.** Going from 10 to 20 km a week matters much more than going from 60 to
+70, so the model uses log(weekly km).
+
+## Modelling approach
+
+1. **Benchmark model** with the variables a coach would expect to matter (age, sex, VO₂ max, mileage).
+2. **Diagnostics:** Breusch–Pagan test for heteroscedasticity (p = `r formatC(bptest(m2)$p.value, format = "e", digits = 1)`),
+   so inference uses **robust (HC1) standard errors**. A RESET test (p = `r formatC(resettest(m2, power = 2:3)$p.value, format = "e", digits = 1)`)
+   shows the benchmark misses non-linear effects.
+3. **Automatic selection:** forward stepwise with **BIC** over all variables plus their squares.
+   Variables are **centred before squaring** to limit multicollinearity, and the test set is centred with
+   *training* means to avoid leakage.
+4. **Honest evaluation:** performance is measured on 300 runners not used for fitting, against a naive baseline.
+
+```{r effects}
+ct <- coeftest(m3, vcov = vcovHC(m3, type = "HC1"))
+lin <- ct[grepl("_c$|^female$|^speed", rownames(ct)), , drop = FALSE]
+# express log-mileage effect per doubling of weekly km: beta * log(2)
+if ("log_wm_c" %in% rownames(lin)) lin["log_wm_c", 1:2] <- lin["log_wm_c", 1:2] * log(2)
+nice <- c(vo2_max_c = "VO₂ max (+1 unit)", log_wm_c = "Weekly km (doubling)",
+          female = "Female (vs male)", age_c = "Age (+1 year, at mean age)",
+          bmi_c = "BMI (+1, at mean BMI)", speed_work_sessions = "Speed sessions (+1 / week)",
+          training_commitment_c = "Training commitment (+1)", stride_c = "Stride (+1 cm, at mean)",
+          height_cm_c = "Height (+1 cm, at mean)", start_age_c = "Starting age (+1 year)",
+          running_experience_months_c = "Experience (+1 month)", resting_heart_rate_bpm = "Resting HR")
+knitr::kable(tibble(Variable = ifelse(rownames(lin) %in% names(nice), nice[rownames(lin)], rownames(lin)),
+                    `Effect on 10K time (min)` = f2(lin[, 1], 3),
+                    `Robust SE` = f2(lin[, 2], 3),
+                    `p-value` = formatC(lin[, 4], format = "e", digits = 1)),
+             align = "lrrr")
+```
+
+*Effects are partial: each holds the other variables constant. For variables with a squared term,
+the effect shown applies at the average value.*
+
+## Reflection: what I would do differently
+
+```{r outlier-check}
+# The original team analysis removed every observation flagged by ANY of three rules
+# (leverage > 2k/n, |std. residual| > 3, Cook's D > 4/n) before model selection.
+k <- length(coef(m2)); n <- nrow(tr)
+flag <- hatvalues(m2) > 2 * k / n | abs(rstandard(m2)) > 3 | cooks.distance(m2) > 4 / n
+tr_c <- tr[!flag, ]
+null_c <- lm(tenk_time_minutes ~ 1, data = tr_c)
+m3_c <- step(null_c, scope = list(lower = null_c, upper = lm(full_f, data = tr_c)),
+             direction = "forward", k = log(nrow(tr_c)), trace = 0)
+r_c <- rmse(m3_c, te)
+```
+
+- **Outlier removal.** In the hackathon we removed every runner flagged by *any* of three
+  influence rules: `r sum(flag)` runners (`r percent(mean(flag), 0.1)` of the data). Re-running the
+  pipeline both ways shows a test RMSE of **`r f2(r_c)` min with removal vs `r f2(best)` min without**.
+  `r if (r_c > best) "Removal made out-of-sample accuracy *worse*, so I now keep all observations unless a value is clearly an error." else "Removal helped only slightly; a single, documented rule (e.g. Cook's D) would be easier to justify than three combined."`
+  The lesson is to judge cleaning rules by their effect on unseen data.
+- **Cross-validation** instead of one train/test split would give a more stable error estimate.
+- **Residual non-linearity:** the RESET test on the final model (p = `r formatC(resettest(m3, power = 2:3)$p.value, format = "e", digits = 1)`)
+  `r if (resettest(m3, power = 2:3)$p.value < 0.01) "still flags some misspecification; interactions (e.g. sex × VO₂ max) would be the next thing to test." else "no longer flags misspecification at the 1% level."`
+
+## Reproduce
+
+Place the course files `runners_train.csv` and `runners_test.csv` in `data/` (not included), then:
+
+```r
+rmarkdown::render("analysis.Rmd", output_file = "README.md")
+```
+
+---
+
+*Team project: the original hackathon analysis was done as a team. This repository is my own
+re-analysis and write-up, prepared with an AI-assisted workflow (Claude Code). I reviewed the
+modelling choices and interpreted the results.*
